@@ -2,20 +2,29 @@ name: Clinic Auto Sync
 on:
   push:
     branches: [main]
-  workflow_dispatch:
   schedule:
     - cron: '13,43 * * * *'
+  workflow_dispatch:
+    inputs:
+      runner:
+        description: GitHub runner
+        type: choice
+        options: [macos-15, ubuntu-latest]
+        default: macos-15
+
 permissions:
   contents: read
   pages: write
   id-token: write
+
 concurrency:
   group: clinic-pages
   cancel-in-progress: false
+
 jobs:
   publish:
     if: github.ref == 'refs/heads/main'
-    runs-on: ubuntu-latest
+    runs-on: ${{ inputs.runner || 'macos-15' }}
     timeout-minutes: 12
     environment:
       name: github-pages
@@ -24,24 +33,80 @@ jobs:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
-      - uses: actions/configure-pages@v5
+      - uses: actions/configure-pages@v6
       - uses: actions/cache@v6
         with:
           path: .state/clinic-registry.json
           key: dlt-v2-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: dlt-v2-
-      - name: Read and validate all DLT pages
+
+      - name: Check DLT and build Pages
+        shell: bash
         run: |
-          for try in 1 2 3; do
-            if python3 -c 'import Open_Clinic as c; c.build()'; then
-              python3 -c 'import json; print("Clinics:",json.load(open("_site/clinic-registry.json"))["total"])' >> "$GITHUB_STEP_SUMMARY"
-              exit 0
-            fi
-            sleep 15
-          done
-          exit 1
-      - uses: actions/upload-pages-artifact@v4
+          python3 -u - <<'PY'
+          from pathlib import Path
+          import json, os, time, urllib.request, urllib.error
+          import Open_Clinic as c
+
+          def announce(level,msg):
+              msg=str(msg).replace('%','%25').replace('\n','%0A').replace('\r','%0D')
+              print(f'::{level} title=DLT registry::{msg}')
+
+          def get(page):
+              url=f'{c.API}?page={page}&pageSize={c.SIZE}'
+              for attempt in (1,2):
+                  try:
+                      req=urllib.request.Request(url,headers={'Accept':'application/json','User-Agent':'ClinicNearMe/1.2'})
+                      with urllib.request.urlopen(req,timeout=45) as response:
+                          c.check(response.status==200 and response.url==url, 'Unexpected response')
+                          out=json.load(response)
+                      print('Page',page,'loaded')
+                      return out
+                  except (OSError,ValueError) as ex:
+                      reason=getattr(ex,'reason',ex)
+                      print('Page',page,'attempt',attempt,type(ex).__name__,str(reason)[:140])
+                      if attempt==2 or (isinstance(ex,urllib.error.HTTPError) and ex.code<500):
+                          raise RuntimeError(f'Page {page} {type(ex).__name__}: {str(ex)[:150]}') from ex
+                      time.sleep(4)
+
+          before,seed,after=c.read_html(Path('index.html'))
+          state=Path('.state/clinic-registry.json')
+          prior=seed
+          if state.is_file():
+              cached=json.loads(state.read_text(encoding='utf8'))
+              if c.valid(cached) and cached['checked']>prior['checked']:
+                  prior=cached
+          manual=None
+          for path in [Path('clinic-registry.json'),*Path('.').glob('ClinicNearMe_*.json')]:
+              if not path.is_file():
+                  continue
+              d=json.loads(path.read_text(encoding='utf-8-sig'))
+              if c.valid(d) and d.get('total')==len(d['items']) and d['checked']>prior['checked'] and d['total']>=len(prior['items'])*.8:
+                  prior=manual=d
+          source='DLT'
+          try:
+              data=c.sync(prior,fetch=get)
+          except Exception as ex:
+              if manual is None or os.getenv('GITHUB_EVENT_NAME')!='push':
+                  announce('error',f'{type(ex).__name__}: {str(ex)[:200]}. Keeping last deployment.')
+                  raise
+              pub='https://saravuthpongsalee.github.io/findClinicNearMe/clinic-registry.json'
+              with urllib.request.urlopen(pub+'?r='+str(c.now()),timeout=20) as response:
+                  old=json.load(response)
+              c.check(c.valid(old) and manual['checked']>old['checked'] and manual['total']>=len(old['items'])*.8,'Backup is older or invalid')
+              data=manual
+              source='Verified backup (DLT unavailable)'
+              announce('warning',f'{str(ex)[:180]}. Publishing newer backup with original timestamp.')
+          raw=c.encode(data)
+          c.save(Path('_site/index.html'),before+raw+after)
+          c.save(Path('_site/clinic-registry.json'),raw)
+          c.save(state,raw)
+          with open(os.environ['GITHUB_STEP_SUMMARY'],'a') as output:
+              print('Clinics:',len(data['items']),'| Source:',source,file=output)
+          PY
+
+      - uses: actions/upload-pages-artifact@v5
         with:
           path: _site
       - id: live
-        uses: actions/deploy-pages@v4
+        uses: actions/deploy-pages@v5
