@@ -1,0 +1,47 @@
+name: Clinic Auto Sync
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+  schedule:
+    - cron: '13,43 * * * *'
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+concurrency:
+  group: clinic-pages
+  cancel-in-progress: false
+jobs:
+  publish:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    environment:
+      name: github-pages
+      url: ${{ steps.live.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/configure-pages@v5
+      - uses: actions/cache@v6
+        with:
+          path: .state/clinic-registry.json
+          key: dlt-v2-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: dlt-v2-
+      - name: Read and validate all DLT pages
+        run: |
+          for try in 1 2 3; do
+            if python3 -c 'import Open_Clinic as c; c.build()'; then
+              python3 -c 'import json; print("Clinics:",json.load(open("_site/clinic-registry.json"))["total"])' >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+            sleep 15
+          done
+          exit 1
+      - uses: actions/upload-pages-artifact@v4
+        with:
+          path: _site
+      - id: live
+        uses: actions/deploy-pages@v4
