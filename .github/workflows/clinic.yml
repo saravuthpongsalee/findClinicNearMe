@@ -9,8 +9,8 @@ on:
       runner:
         description: GitHub runner
         type: choice
-        options: [macos-15, ubuntu-latest]
-        default: macos-15
+        options: [ubuntu-latest, macos-15]
+        default: ubuntu-latest
 
 permissions:
   contents: read
@@ -19,12 +19,12 @@ permissions:
 
 concurrency:
   group: clinic-pages
-  cancel-in-progress: false
+  cancel-in-progress: ${{ github.event_name == 'push' }}
 
 jobs:
   publish:
     if: github.ref == 'refs/heads/main'
-    runs-on: ${{ inputs.runner || 'macos-15' }}
+    runs-on: ${{ inputs.runner || 'ubuntu-latest' }}
     timeout-minutes: 12
     environment:
       name: github-pages
@@ -40,7 +40,7 @@ jobs:
           key: dlt-v2-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: dlt-v2-
 
-      - name: Check DLT and build Pages
+      - name: Prepare newest registry for Pages
         shell: bash
         run: |
           python3 -u - <<'PY'
@@ -76,33 +76,49 @@ jobs:
               cached=json.loads(state.read_text(encoding='utf8'))
               if c.valid(cached) and cached['checked']>prior['checked']:
                   prior=cached
-          manual=None
-          for path in [Path('clinic-registry.json'),*Path('.').glob('ClinicNearMe_*.json')]:
-              if not path.is_file():
-                  continue
-              d=json.loads(path.read_text(encoding='utf-8-sig'))
-              if c.valid(d) and d.get('total')==len(d['items']) and d['checked']>prior['checked'] and d['total']>=len(prior['items'])*.8:
-                  prior=manual=d
-          source='DLT'
+          # Read the last publication before deciding whether a supplied backup is newer.
+          url='https://saravuthpongsalee.github.io/findClinicNearMe/clinic-registry.json'
+          live=None
           try:
-              data=c.sync(prior,fetch=get)
-          except Exception as ex:
-              if manual is None or os.getenv('GITHUB_EVENT_NAME')!='push':
-                  announce('error',f'{type(ex).__name__}: {str(ex)[:200]}. Keeping last deployment.')
+              with urllib.request.urlopen(url+'?r='+str(c.now()),timeout=25) as r:
+                  x=json.load(r)
+              if c.valid(x):
+                  live=x
+                  if x['checked']>prior['checked']:
+                      prior=x
+          except (OSError,ValueError) as ex:
+              announce('warning',f'Pages comparison unavailable: {str(ex)[:125]}')
+
+          data=None
+          if os.getenv('GITHUB_EVENT_NAME')=='push' and live is not None:
+              for path in [Path('clinic-registry.json'),*sorted(Path('.').glob('ClinicNearMe_*.json'))]:
+                  if not path.is_file(): continue
+                  try:
+                      d=json.loads(path.read_text(encoding='utf-8-sig'))
+                  except (ValueError,OSError):
+                      continue
+                  if (c.valid(d) and d.get('total')==len(d['items'])
+                      and d['checked']>live['checked'] and d['checked']>=prior['checked']
+                      and d['total']>=len(prior['items'])*.8
+                      and (data is None or d['checked']>data['checked'])):
+                      data=d
+
+          if data is not None:
+              source='Verified backup'
+              print('Publishing newer validated registry. Scheduled runs will contact DLT.')
+          else:
+              source='DLT'
+              try:
+                  data=c.sync(prior,fetch=get)
+              except Exception as ex:
+                  announce('error',f'{type(ex).__name__}: {str(ex)[:180]}. Previous publication kept.')
                   raise
-              pub='https://saravuthpongsalee.github.io/findClinicNearMe/clinic-registry.json'
-              with urllib.request.urlopen(pub+'?r='+str(c.now()),timeout=20) as response:
-                  old=json.load(response)
-              c.check(c.valid(old) and manual['checked']>old['checked'] and manual['total']>=len(old['items'])*.8,'Backup is older or invalid')
-              data=manual
-              source='Verified backup (DLT unavailable)'
-              announce('warning',f'{str(ex)[:180]}. Publishing newer backup with original timestamp.')
           raw=c.encode(data)
           c.save(Path('_site/index.html'),before+raw+after)
           c.save(Path('_site/clinic-registry.json'),raw)
           c.save(state,raw)
           with open(os.environ['GITHUB_STEP_SUMMARY'],'a') as output:
-              print('Clinics:',len(data['items']),'| Source:',source,file=output)
+              print('Clinics:',len(data['items']),'| Source:',source,'| Bangkok:',time.strftime('%Y-%m-%d %H:%M:%S', time.gmtime(data['checked']/1000+7*3600)),file=output)
           PY
 
       - uses: actions/upload-pages-artifact@v5
